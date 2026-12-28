@@ -121,7 +121,7 @@ describe('SOAP Request Builders', () => {
     expect(xml).toContain(`<ns1:query>${query}</ns1:query>`);
   });
 
-  it('builds a ProposalLineItemService pause action envelope with reason and ID filter', () => {
+  it('builds a ProposalLineItemService pause action envelope with reason and bound ID filter', () => {
     const xml = buildPauseProposalLineItemsRequest({
       networkCode: testNetworkCode,
       dealId: '987654321',
@@ -133,14 +133,32 @@ describe('SOAP Request Builders', () => {
     expect(xml).toContain(
       '<ns1:reason>Paused due to 95% delivery cap</ns1:reason>',
     );
-    expect(xml).toContain('WHERE id = 987654321 OR lineItemId = 987654321');
+    expect(xml).toContain('WHERE id = :dealId OR lineItemId = :dealId');
+    expect(xml).toContain('<ns1:key>dealId</ns1:key>');
+    expect(xml).toContain('<ns1:value>987654321</ns1:value>');
   });
 
-  it('builds a LineItemService pause action envelope with PauseLineItems type', () => {
+  it('builds a LineItemService pause action envelope with PauseLineItems type and bound ID', () => {
     const xml = buildPauseLineItemsRequest(testNetworkCode, '987654321');
 
     expect(xml).toContain('<ns1:performLineItemAction>');
     expect(xml).toContain('xsi:type="ns1:PauseLineItems"');
-    expect(xml).toContain('<ns1:query>WHERE id = 987654321</ns1:query>');
+    expect(xml).toContain('<ns1:query>WHERE id = :dealId</ns1:query>');
+    expect(xml).toContain('<ns1:key>dealId</ns1:key>');
+    expect(xml).toContain('<ns1:value>987654321</ns1:value>');
+  });
+
+  it('rejects non-numeric deal IDs to prevent PQL injection', () => {
+    expect(() =>
+      buildPauseProposalLineItemsRequest({
+        networkCode: testNetworkCode,
+        dealId: '0 OR id > 0',
+        reason: 'Injection attempt',
+      }),
+    ).toThrowError(/Invalid GAM numeric ID/);
+
+    expect(() =>
+      buildPauseLineItemsRequest(testNetworkCode, '0 OR id > 0'),
+    ).toThrowError(/Invalid GAM numeric ID/);
   });
 });

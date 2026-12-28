@@ -80,7 +80,7 @@ describe('GAM Service Client', () => {
     );
 
     XmlService.parse = jasmine
-      .createSpy('parse')
+      .createSpy<typeof XmlService.parse>('parse')
       .and.returnValues(proposalDoc, lineItemDoc);
     spyOn(UrlFetchApp, 'fetch').and.returnValues(
       createHttpResponse(200, '<proposal-xml/>'),
@@ -166,5 +166,209 @@ describe('GAM Service Client', () => {
       service: 'LineItemService',
       numChanges: 1,
     });
+  });
+
+  it('merges ProposalLineItem estimatedQuantity with linked LineItem live delivery via dfpLineItemId', () => {
+    const proposalDoc = createSoapRvalDocument(
+      'getProposalLineItemsByStatementResponse',
+      [
+        {
+          name: 'results',
+          children: [
+            {name: 'id', text: '3001'},
+            {name: 'dfpLineItemId', text: '4001'},
+            {name: 'name', text: 'Example Preferred Deal'},
+            {name: 'computedStatus', text: 'DELIVERING'},
+            {name: 'estimatedMinimumImpressions', text: '100000'},
+            {name: 'deliveredUnits', text: '10000'},
+          ],
+        },
+      ],
+    );
+    const lineItemDoc = createSoapRvalDocument(
+      'getLineItemsByStatementResponse',
+      [
+        {
+          name: 'results',
+          children: [
+            {name: 'id', text: '4001'},
+            {name: 'name', text: 'Example Preferred Deal'},
+            {name: 'status', text: 'DELIVERING'},
+            {
+              name: 'dealInfo',
+              children: [{name: 'externalDealId', text: 'DEAL-4001'}],
+            },
+            {
+              name: 'stats',
+              children: [{name: 'impressionsDelivered', text: '75000'}],
+            },
+          ],
+        },
+      ],
+    );
+
+    XmlService.parse = jasmine
+      .createSpy<typeof XmlService.parse>('parse')
+      .and.returnValues(proposalDoc, lineItemDoc);
+    spyOn(UrlFetchApp, 'fetch').and.returnValues(
+      createHttpResponse(200, '<proposal-xml/>'),
+      createHttpResponse(200, '<lineitem-xml/>'),
+    );
+
+    expect(fetchPreferredDeals('12345678', 'fake-oauth-token')).toEqual([
+      {
+        id: '4001',
+        dealId: 'DEAL-4001',
+        name: 'Example Preferred Deal',
+        estimatedQuantity: 100000,
+        deliveredImpressions: 75000,
+        progressPercent: 75,
+        status: 'DELIVERING',
+      },
+    ]);
+  });
+
+  it('paginates using raw result count even when a 500-item page contains archived items', () => {
+    const fullPageItems = Array.from({length: 500}, (_, index) => ({
+      name: 'results',
+      children: [
+        {name: 'id', text: String(1000 + index)},
+        {name: 'name', text: `Deal ${index}`},
+        {name: 'computedStatus', text: 'DELIVERING'},
+        {name: 'estimatedMinimumImpressions', text: '1000'},
+        ...(index === 0 ? [{name: 'isArchived', text: 'true'}] : []),
+      ],
+    }));
+    const secondPageDoc = createSoapRvalDocument(
+      'getProposalLineItemsByStatementResponse',
+      [
+        {
+          name: 'results',
+          children: [
+            {name: 'id', text: '2000'},
+            {name: 'name', text: 'Page 2 Deal'},
+            {name: 'computedStatus', text: 'DELIVERING'},
+            {name: 'estimatedMinimumImpressions', text: '2000'},
+          ],
+        },
+      ],
+    );
+    const emptyLineItemsDoc = createSoapRvalDocument(
+      'getLineItemsByStatementResponse',
+      [],
+    );
+
+    XmlService.parse = jasmine
+      .createSpy<typeof XmlService.parse>('parse')
+      .and.returnValues(
+        createSoapRvalDocument(
+          'getProposalLineItemsByStatementResponse',
+          fullPageItems,
+        ),
+        secondPageDoc,
+        emptyLineItemsDoc,
+      );
+    const fetchSpy = spyOn(UrlFetchApp, 'fetch').and.returnValues(
+      createHttpResponse(200, '<p1/>'),
+      createHttpResponse(200, '<p2/>'),
+      createHttpResponse(200, '<li/>'),
+    );
+
+    const deals = fetchPreferredDeals('12345678', 'fake-oauth-token');
+
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(deals.length).toBe(500);
+    expect(deals[499].id).toBe('2000');
+  });
+
+  it('logs HTTP SOAP fault details when GAM returns a non-200 status', () => {
+    const loggerSpy = spyOn(Logger, 'log');
+    spyOn(UrlFetchApp, 'fetch').and.returnValues(
+      createHttpResponse(500, '<soap:Fault>NETWORK_NOT_FOUND</soap:Fault>'),
+      createHttpResponse(500, '<soap:Fault>NETWORK_NOT_FOUND</soap:Fault>'),
+    );
+
+    expect(fetchPreferredDeals('99999999', 'fake-oauth-token')).toEqual([]);
+    expect(loggerSpy).toHaveBeenCalledWith(
+      'GAM SOAP error (ProposalLineItemService, HTTP 500): <soap:Fault>NETWORK_NOT_FOUND</soap:Fault>',
+    );
+    expect(loggerSpy).toHaveBeenCalledWith(
+      'GAM SOAP error (LineItemService, HTTP 500): <soap:Fault>NETWORK_NOT_FOUND</soap:Fault>',
+    );
+  });
+
+  it('ignores duplicate LineItem entries across pages so merged metrics are preserved', () => {
+    const proposalDoc = createSoapRvalDocument(
+      'getProposalLineItemsByStatementResponse',
+      [
+        {
+          name: 'results',
+          children: [
+            {name: 'id', text: '3001'},
+            {name: 'dfpLineItemId', text: '4001'},
+            {name: 'name', text: 'Example Preferred Deal'},
+            {name: 'computedStatus', text: 'DELIVERING'},
+            {name: 'estimatedMinimumImpressions', text: '100000'},
+          ],
+        },
+      ],
+    );
+    const lineItemDoc = createSoapRvalDocument(
+      'getLineItemsByStatementResponse',
+      [
+        {
+          name: 'results',
+          children: [
+            {name: 'id', text: '4001'},
+            {name: 'name', text: 'Example Preferred Deal'},
+            {name: 'status', text: 'DELIVERING'},
+            {
+              name: 'dealInfo',
+              children: [{name: 'externalDealId', text: 'DEAL-4001'}],
+            },
+            {
+              name: 'stats',
+              children: [{name: 'impressionsDelivered', text: '75000'}],
+            },
+          ],
+        },
+        {
+          name: 'results',
+          children: [
+            {name: 'id', text: '4001'},
+            {name: 'name', text: 'Example Preferred Deal'},
+            {name: 'status', text: 'DELIVERING'},
+            {
+              name: 'dealInfo',
+              children: [{name: 'externalDealId', text: 'DEAL-4001'}],
+            },
+            {
+              name: 'stats',
+              children: [{name: 'impressionsDelivered', text: '75000'}],
+            },
+          ],
+        },
+      ],
+    );
+
+    XmlService.parse = jasmine
+      .createSpy<typeof XmlService.parse>('parse')
+      .and.returnValues(proposalDoc, lineItemDoc);
+    spyOn(UrlFetchApp, 'fetch').and.returnValues(
+      createHttpResponse(200, '<proposal-xml/>'),
+      createHttpResponse(200, '<lineitem-xml/>'),
+    );
+
+    expect(fetchPreferredDeals('12345678', 'fake-oauth-token')).toEqual([
+      {
+        id: '4001',
+        dealId: 'DEAL-4001',
+        name: 'Example Preferred Deal',
+        estimatedQuantity: 100000,
+        deliveredImpressions: 75000,
+        progressPercent: 75,
+        status: 'DELIVERING',
+      },
+    ]);
   });
 });

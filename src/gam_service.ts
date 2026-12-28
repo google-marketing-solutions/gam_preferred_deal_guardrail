@@ -26,13 +26,16 @@ import {
   buildPauseProposalLineItemsRequest,
 } from './soap_builders';
 import {
-  parseLineItemResponse,
+  ParsedDealsPage,
+  parseLineItemPage,
   parseNumChangesResponse,
-  parseProposalLineItemResponse,
+  parseProposalLineItemPage,
 } from './soap_parsers';
 import {PauseDealOptions, PauseResult, PreferredDeal} from './types';
 
 const BASE_URL = `https://ads.google.com/apis/ads/publisher/${API_VERSION}`;
+const PAGE_SIZE = 500;
+const MAX_PAGES = 20;
 
 const ACTIVE_DEAL_STATUSES: readonly string[] = [
   'READY',
@@ -69,7 +72,15 @@ function executeSoapPost(params: SoapRequestParams): string | null {
     payload: params.payload,
     muteHttpExceptions: true,
   });
-  return response.getResponseCode() === 200 ? response.getContentText() : null;
+  const statusCode = response.getResponseCode();
+  const body = response.getContentText();
+  if (statusCode === 200) {
+    return body;
+  }
+  Logger.log(
+    `GAM SOAP error (${params.serviceName}, HTTP ${statusCode}): ${body}`,
+  );
+  return null;
 }
 
 /** Returns whether a deal status represents an active or paused deal to display. */
@@ -83,32 +94,109 @@ function isTrackableDealStatus(status: string): boolean {
   );
 }
 
+/** Fetches all pages of deals for a GAM statement query using LIMIT/OFFSET pagination. */
+function fetchPagedDeals(
+  buildPayload: (query: string) => string,
+  serviceName: 'ProposalLineItemService' | 'LineItemService',
+  soapAction: string,
+  baseQuery: string,
+  parsePage: (xml: string) => ParsedDealsPage,
+  oauthToken: string,
+): PreferredDeal[] {
+  const allDeals: PreferredDeal[] = [];
+  let offset = 0;
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
+    const pagedQuery = `${baseQuery} LIMIT ${PAGE_SIZE} OFFSET ${offset}`;
+    const xml = executeSoapPost({
+      serviceName,
+      soapAction,
+      payload: buildPayload(pagedQuery),
+      oauthToken,
+    });
+    if (xml == null) break;
+
+    const page = parsePage(xml);
+    allDeals.push(...page.deals);
+    if (page.rawResultCount < PAGE_SIZE) break;
+    if (pageIndex === MAX_PAGES - 1) {
+      Logger.log(
+        `Reached MAX_PAGES (${MAX_PAGES}) pagination limit for ${serviceName}.`,
+      );
+      break;
+    }
+    offset += PAGE_SIZE;
+  }
+
+  return allDeals;
+}
+
+/** Merges a ProposalLineItem record with its linked trafficked LineItem record. */
+function mergeProposalAndLineItem(
+  proposalDeal: PreferredDeal,
+  lineItemDeal: PreferredDeal,
+): PreferredDeal {
+  const preferLineItemIdentity =
+    proposalDeal.dfpLineItemId === lineItemDeal.id ||
+    lineItemDeal.deliveredImpressions > 0;
+  const estimatedQuantity =
+    lineItemDeal.estimatedQuantity > 0
+      ? lineItemDeal.estimatedQuantity
+      : proposalDeal.estimatedQuantity;
+  const deliveredImpressions =
+    lineItemDeal.deliveredImpressions > 0
+      ? lineItemDeal.deliveredImpressions
+      : proposalDeal.deliveredImpressions;
+  const dealId =
+    lineItemDeal.dealId !== lineItemDeal.id
+      ? lineItemDeal.dealId
+      : proposalDeal.dealId;
+  const progressPercent =
+    estimatedQuantity > 0
+      ? (deliveredImpressions / estimatedQuantity) * 100
+      : 0;
+
+  return {
+    id: preferLineItemIdentity ? lineItemDeal.id : proposalDeal.id,
+    dealId,
+    name: preferLineItemIdentity
+      ? lineItemDeal.name || proposalDeal.name
+      : proposalDeal.name,
+    estimatedQuantity,
+    deliveredImpressions,
+    progressPercent,
+    status: lineItemDeal.status || proposalDeal.status,
+  };
+}
+
 /**
- * Fetches and deduplicates active Preferred Deals across ProposalLineItemService
- * and LineItemService.
+ * Fetches, merges, and deduplicates active Preferred Deals across
+ * ProposalLineItemService and LineItemService.
  */
 export function fetchPreferredDeals(
   networkCode: string,
   oauthToken: string = ScriptApp.getOAuthToken(),
 ): PreferredDeal[] {
   const dealsById = new Map<string, PreferredDeal>();
-  const seenDealIds = new Set<string>();
+  const idByDealId = new Map<string, string>();
+  const idByDfpLineItemId = new Map<string, string>();
 
   try {
-    const proposalPayload = buildGetProposalLineItemsRequest(
-      networkCode,
-      "WHERE lineItemType = 'PREFERRED_DEAL' ORDER BY id DESC",
-    );
-    const proposalXml = executeSoapPost({
-      serviceName: 'ProposalLineItemService',
-      soapAction: 'getProposalLineItemsByStatement',
-      payload: proposalPayload,
+    const proposalDeals = fetchPagedDeals(
+      (query) => buildGetProposalLineItemsRequest(networkCode, query),
+      'ProposalLineItemService',
+      'getProposalLineItemsByStatement',
+      "WHERE lineItemType = 'PREFERRED_DEAL' AND isArchived = false ORDER BY id DESC",
+      parseProposalLineItemPage,
       oauthToken,
-    });
-    if (proposalXml != null) {
-      for (const deal of parseProposalLineItemResponse(proposalXml)) {
-        dealsById.set(deal.id, deal);
-        seenDealIds.add(deal.dealId);
+    );
+    for (const deal of proposalDeals) {
+      dealsById.set(deal.id, deal);
+      if (deal.dealId && deal.dealId !== deal.dfpLineItemId) {
+        idByDealId.set(deal.dealId, deal.id);
+      }
+      if (deal.dfpLineItemId) {
+        idByDfpLineItemId.set(deal.dfpLineItemId, deal.id);
       }
     }
   } catch (e) {
@@ -116,22 +204,33 @@ export function fetchPreferredDeals(
   }
 
   try {
-    const lineItemPayload = buildGetLineItemsRequest(
-      networkCode,
+    const lineItemDeals = fetchPagedDeals(
+      (query) => buildGetLineItemsRequest(networkCode, query),
+      'LineItemService',
+      'getLineItemsByStatement',
       "WHERE lineItemType = 'PREFERRED_DEAL' AND status IN ('READY', 'DELIVERING', 'PAUSED') ORDER BY id DESC",
-    );
-    const lineItemXml = executeSoapPost({
-      serviceName: 'LineItemService',
-      soapAction: 'getLineItemsByStatement',
-      payload: lineItemPayload,
+      parseLineItemPage,
       oauthToken,
-    });
-    if (lineItemXml != null) {
-      for (const deal of parseLineItemResponse(lineItemXml)) {
-        if (!dealsById.has(deal.id) && !seenDealIds.has(deal.dealId)) {
-          dealsById.set(deal.id, deal);
-          seenDealIds.add(deal.dealId);
-        }
+    );
+    const seenLineItemIds = new Set<string>();
+    for (const lineItemDeal of lineItemDeals) {
+      if (seenLineItemIds.has(lineItemDeal.id)) continue;
+      seenLineItemIds.add(lineItemDeal.id);
+
+      const matchedProposalId =
+        idByDfpLineItemId.get(lineItemDeal.id) ??
+        idByDealId.get(lineItemDeal.dealId);
+      const matchedProposal =
+        (matchedProposalId != null
+          ? dealsById.get(matchedProposalId)
+          : undefined) ?? dealsById.get(lineItemDeal.id);
+
+      if (matchedProposal != null) {
+        const merged = mergeProposalAndLineItem(matchedProposal, lineItemDeal);
+        dealsById.delete(matchedProposal.id);
+        dealsById.set(merged.id, merged);
+      } else {
+        dealsById.set(lineItemDeal.id, lineItemDeal);
       }
     }
   } catch (e) {

@@ -171,6 +171,35 @@ describe('SOAP Response Parsers', () => {
     ]);
   });
 
+  it('extracts dfpLineItemId from ProposalLineItemService responses when present', () => {
+    stubXmlServiceRval('getProposalLineItemsByStatementResponse', [
+      {
+        name: 'results',
+        children: [
+          {name: 'id', text: '3001'},
+          {name: 'dfpLineItemId', text: '4001'},
+          {name: 'name', text: 'Example Preferred Deal'},
+          {name: 'computedStatus', text: 'DELIVERING'},
+          {name: 'estimatedMinimumImpressions', text: '100000'},
+          {name: 'deliveredUnits', text: '10000'},
+        ],
+      },
+    ]);
+
+    expect(parseProposalLineItemResponse('<soap/>')).toEqual([
+      {
+        id: '3001',
+        dealId: '4001',
+        dfpLineItemId: '4001',
+        name: 'Example Preferred Deal',
+        estimatedQuantity: 100000,
+        deliveredImpressions: 10000,
+        progressPercent: 10,
+        status: 'DELIVERING',
+      },
+    ]);
+  });
+
   it('extracts numChanges count from a performAction SOAP response', () => {
     stubXmlServiceRval('performProposalLineItemActionResponse', [
       {name: 'numChanges', text: '2'},

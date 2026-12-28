@@ -27,6 +27,8 @@ export interface PreferredDeal {
   readonly id: string;
   /** External Marketplace or proposal deal identifier. */
   readonly dealId: string;
+  /** Linked GAM ad-server LineItem ID when parsed from a ProposalLineItem. */
+  readonly dfpLineItemId?: string;
   readonly name: string;
   readonly estimatedQuantity: number;
   readonly deliveredImpressions: number;

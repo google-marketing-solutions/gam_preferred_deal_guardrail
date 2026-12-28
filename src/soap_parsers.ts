@@ -107,6 +107,9 @@ function parseResultElement(
     .getChild('dealInfo', gamNamespace)
     ?.getChildText('externalDealId', gamNamespace)
     ?.trim();
+  const dfpLineItemId = resultElement
+    .getChildText('dfpLineItemId', gamNamespace)
+    ?.trim();
   const dealId =
     (nestedDealId != null && nestedDealId !== '' ? nestedDealId : undefined) ??
     getFirstChildText({
@@ -142,6 +145,7 @@ function parseResultElement(
   return {
     id,
     dealId,
+    ...(dfpLineItemId != null && dfpLineItemId !== '' ? {dfpLineItemId} : {}),
     name,
     estimatedQuantity,
     deliveredImpressions,
@@ -150,12 +154,19 @@ function parseResultElement(
   };
 }
 
-/** Parses `<results>` elements from a GAM SOAP response operation into PreferredDeal records. */
-function parseDealsFromSoapResponse(
+/** Parsed page of deals alongside the unfiltered XML `<results>` count for pagination. */
+export interface ParsedDealsPage {
+  readonly deals: PreferredDeal[];
+  readonly rawResultCount: number;
+}
+
+/** Parses `<results>` elements from a GAM SOAP response operation into a ParsedDealsPage. */
+function parseDealsPageFromSoapResponse(
   xmlText: string,
   responseOperationName: string,
-): PreferredDeal[] {
+): ParsedDealsPage {
   const deals: PreferredDeal[] = [];
+  let rawResultCount = 0;
   try {
     const soapEnvNamespace = XmlService.getNamespace('soapenv', SOAP_ENV_URI);
     const gamNamespace = XmlService.getNamespace('ns1', GAM_NAMESPACE_URI);
@@ -166,6 +177,7 @@ function parseDealsFromSoapResponse(
         ?.getChild(responseOperationName, gamNamespace)
         ?.getChild('rval', gamNamespace)
         ?.getChildren('results', gamNamespace) ?? [];
+    rawResultCount = results.length;
     for (const resultElement of results) {
       const deal = parseResultElement(resultElement, gamNamespace);
       if (deal != null) deals.push(deal);
@@ -173,14 +185,22 @@ function parseDealsFromSoapResponse(
   } catch (e) {
     Logger.log(`${responseOperationName} parse error:`, e);
   }
-  return deals;
+  return {deals, rawResultCount};
 }
 
 /** Parses a ProposalLineItemService SOAP response into PreferredDeal records. */
 export function parseProposalLineItemResponse(
   xmlText: string,
 ): PreferredDeal[] {
-  return parseDealsFromSoapResponse(
+  return parseDealsPageFromSoapResponse(
+    xmlText,
+    'getProposalLineItemsByStatementResponse',
+  ).deals;
+}
+
+/** Parses a ProposalLineItemService SOAP response page with raw result count. */
+export function parseProposalLineItemPage(xmlText: string): ParsedDealsPage {
+  return parseDealsPageFromSoapResponse(
     xmlText,
     'getProposalLineItemsByStatementResponse',
   );
@@ -188,7 +208,18 @@ export function parseProposalLineItemResponse(
 
 /** Parses a LineItemService SOAP response into PreferredDeal records. */
 export function parseLineItemResponse(xmlText: string): PreferredDeal[] {
-  return parseDealsFromSoapResponse(xmlText, 'getLineItemsByStatementResponse');
+  return parseDealsPageFromSoapResponse(
+    xmlText,
+    'getLineItemsByStatementResponse',
+  ).deals;
+}
+
+/** Parses a LineItemService SOAP response page with raw result count. */
+export function parseLineItemPage(xmlText: string): ParsedDealsPage {
+  return parseDealsPageFromSoapResponse(
+    xmlText,
+    'getLineItemsByStatementResponse',
+  );
 }
 
 /** Parses the mutated entity count (`numChanges`) from a performAction SOAP response. */

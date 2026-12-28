@@ -68,14 +68,40 @@ function buildSoapEnvelope(
   );
 }
 
+/** Validates that a GAM entity ID is a non-empty unsigned decimal integer. */
+function validateNumericDealId(dealId: string): string {
+  const normalizedId = dealId.trim();
+  if (!/^\d+$/.test(normalizedId)) {
+    throw new Error(`Invalid GAM numeric ID: ${dealId}`);
+  }
+  return normalizedId;
+}
+
 /** Builds a PQL filterStatement XML element for GAM query and action operations. */
 function buildFilterStatementElement(
   query: string,
   gamNs: GoogleAppsScript.XML_Service.Namespace,
+  dealIdBindValue?: {
+    readonly value: string;
+    readonly xsiNs: GoogleAppsScript.XML_Service.Namespace;
+  },
 ): GoogleAppsScript.XML_Service.Element {
-  return XmlService.createElement('filterStatement', gamNs).addContent(
-    XmlService.createElement('query', gamNs).setText(query),
-  );
+  const filterEl = XmlService.createElement(
+    'filterStatement',
+    gamNs,
+  ).addContent(XmlService.createElement('query', gamNs).setText(query));
+  if (dealIdBindValue != null) {
+    const valueEl = XmlService.createElement('value', gamNs)
+      .setAttribute('type', 'ns1:NumberValue', dealIdBindValue.xsiNs)
+      .addContent(
+        XmlService.createElement('value', gamNs).setText(dealIdBindValue.value),
+      );
+    const entryEl = XmlService.createElement('values', gamNs)
+      .addContent(XmlService.createElement('key', gamNs).setText('dealId'))
+      .addContent(valueEl);
+    filterEl.addContent(entryEl);
+  }
+  return filterEl;
 }
 
 /** Builds a SOAP query envelope for the specified GAM statement operation. */
@@ -119,16 +145,22 @@ export function buildGetLineItemsRequest(
 export function buildPauseProposalLineItemsRequest(
   options: PauseProposalLineItemRequestOptions,
 ): string {
+  const validatedDealId = validateNumericDealId(options.dealId);
   const {gamNs, xsiNs} = getSoapNamespaces();
   const actionEl = XmlService.createElement('proposalLineItemAction', gamNs)
     .setAttribute('type', 'ns1:PauseProposalLineItems', xsiNs)
     .addContent(
       XmlService.createElement('reason', gamNs).setText(options.reason),
     );
-  const query = `WHERE id = ${options.dealId} OR lineItemId = ${options.dealId}`;
+  const query = 'WHERE id = :dealId OR lineItemId = :dealId';
   const opEl = XmlService.createElement('performProposalLineItemAction', gamNs)
     .addContent(actionEl)
-    .addContent(buildFilterStatementElement(query, gamNs));
+    .addContent(
+      buildFilterStatementElement(query, gamNs, {
+        value: validatedDealId,
+        xsiNs,
+      }),
+    );
   return buildSoapEnvelope(options.networkCode, opEl);
 }
 
@@ -137,6 +169,7 @@ export function buildPauseLineItemsRequest(
   networkCode: string,
   dealId: string,
 ): string {
+  const validatedDealId = validateNumericDealId(dealId);
   const {gamNs, xsiNs} = getSoapNamespaces();
   const actionEl = XmlService.createElement(
     'lineItemAction',
@@ -144,6 +177,11 @@ export function buildPauseLineItemsRequest(
   ).setAttribute('type', 'ns1:PauseLineItems', xsiNs);
   const opEl = XmlService.createElement('performLineItemAction', gamNs)
     .addContent(actionEl)
-    .addContent(buildFilterStatementElement(`WHERE id = ${dealId}`, gamNs));
+    .addContent(
+      buildFilterStatementElement('WHERE id = :dealId', gamNs, {
+        value: validatedDealId,
+        xsiNs,
+      }),
+    );
   return buildSoapEnvelope(networkCode, opEl);
 }
